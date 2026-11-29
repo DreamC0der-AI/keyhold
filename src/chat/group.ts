@@ -1402,10 +1402,15 @@ function leavesOfGroupInfo(gi: mls.GroupInfo): MemberLeaf[] {
 
 /**
  * Spaces `address` manages whose group was run only by keys of `address` other than `keep`
- * (keys it reset or lost), judged from each space's newest GroupInfo: every admin of the group
- * that is in it is a device of `address` with another root. Nobody can manage those groups any
- * more (members' apps end them, see `admins-reset`), so the app may delete the spaces. Reads
- * each space's whole log: meant to run once, after a reset.
+ * (keys it reset or lost): every admin of the group that is in it is a device of `address` with
+ * another root. Nobody can manage those groups any more (members' apps end them, see
+ * `admins-reset`), so the app may delete the spaces. Reads each space's whole log: meant to run
+ * once, after a reset.
+ *
+ * Judged from the newest GroupInfo that an admin made (signed by an admin's device with a valid
+ * certificate, as its own rules say): only admins change who the admins are, so that one says who
+ * runs the group. A newer GroupInfo from anyone else is not trusted for this: any member can write
+ * one with made-up rules and people, and it would get a group someone still runs deleted.
  */
 export async function spacesRunByLostKeys(provider: StorageProvider, address: Address, keep?: string): Promise<SpaceRef[]> {
   const out: SpaceRef[] = [];
@@ -1415,19 +1420,40 @@ export async function spacesRunByLostKeys(provider: StorageProvider, address: Ad
       if (!(await provider.channel.canManage(space))) continue;
       const raw = await provider.orderedLog.read(space, 0);
       if (!raw.length) continue;
-      const scan = await scanLog(raw);
-      const m = decodeMsg(unb64(scan.lastGi));
-      if (m.wireformat !== 'mls_group_info') continue;
-      const policy = decodePolicy(m.groupInfo.groupContext.extensions as never);
-      const all = leavesOfGroupInfo(m.groupInfo);
+      let best: { gi: mls.GroupInfo; epoch: bigint } | undefined;
+      for (let i = 0; i < raw.length; i++) {
+        let e: LogEntry;
+        try {
+          e = parseJsonBytes<LogEntry>(raw[i]!, 'log entry');
+        } catch {
+          continue;
+        }
+        if (!e.gi || !((i === 0 && e.kind === 'genesis') || (e.kind === 'commit' && e.mls))) continue;
+        let gi: mls.GroupInfo;
+        try {
+          const m = decodeMsg(unb64(e.gi));
+          if (m.wireformat !== 'mls_group_info') continue;
+          gi = m.groupInfo;
+        } catch {
+          continue;
+        }
+        if (best && gi.groupContext.epoch <= best.epoch) continue;
+        const tree = ratchetTreeOfGroupInfo(gi);
+        const node = tree?.[gi.signer * 2];
+        if (!node || node.nodeType !== 'leaf') continue;
+        const signer = leafFromCredential(node.leaf.credential, gi.signer);
+        if (!signer || signer.device !== b64(node.leaf.signaturePublicKey)) continue;
+        const policy = decodePolicy(gi.groupContext.extensions as never);
+        if (!policy.admins.includes(signer.root)) continue;
+        if (!(await verifyGroupInfoSignature(gi, unb64(signer.device), cs.signature))) continue;
+        best = { gi, epoch: gi.groupContext.epoch };
+      }
+      if (!best) continue;
+      const policy = decodePolicy(best.gi.groupContext.extensions as never);
+      const all = leavesOfGroupInfo(best.gi);
       const admins = policy.admins.filter((a) => all.some((l) => l.root === a));
       const lost = (a: string) => a !== keep && all.some((l) => l.root === a && l.address === address);
       if (!admins.length || !admins.every(lost)) continue;
-      // Signed by a device in its own tree (whoever committed last). A member could still forge
-      // one with made-up rules; the most that buys them is the owner deleting a space it owns.
-      const signer = all.find((l) => l.leafIndex === m.groupInfo.signer);
-      if (!signer) continue;
-      if (!(await verifyGroupInfoSignature(m.groupInfo, unb64(signer.device), cs.signature))) continue;
       out.push(space);
     } catch {
       /* unreadable: leave it alone */
