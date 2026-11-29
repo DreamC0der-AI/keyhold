@@ -1,7 +1,10 @@
 // A person resets their key (lost recovery code): same address, new root key and directory.
 import { describe, expect, it } from 'vitest';
+import * as mls from 'ts-mls';
 import { MemoryWorld } from '../src/storage/index.js';
-import { spacesRunByLostKeys, type Chat, type GroupEvent } from '../src/chat/index.js';
+import { ciphersuite, encodePolicy, POLICY_EXTENSION, spacesRunByLostKeys, type Chat, type GroupEvent } from '../src/chat/index.js';
+import { b64, jsonBytes } from '../src/util/codec.js';
+import { sha256 } from '../src/util/bytes.js';
 import { makeUser, texts, type TestUser } from './chat-helpers.js';
 
 /** Their old key is gone: the directory and pre-keys start over with a new root. */
@@ -132,6 +135,31 @@ describe('key reset', () => {
     expect(of(r.events, 'admins-reset')).toEqual([]);
     expect(of(r.events, 'left')).toMatchObject([{ address: bob.address, by: { address: carol.address } }]);
     expect(gc!.active).toBe(true);
+  });
+
+  it("a member's made-up GroupInfo (old key as the only admin) doesn't get a group someone still runs deleted", async () => {
+    const w = new MemoryWorld({ ownerManagedSpaces: true });
+    const [bob, carol, dave] = [await makeUser(w.session('mem:bob'), 'mem:bob'), await makeUser(w.session('mem:carol'), 'mem:carol'), await makeUser(w.session('mem:dave'), 'mem:dave')];
+    const g = await bob.chat.createGroup('group');
+    await g.inviteMany([carol.address, dave.address]);
+    const [gc] = await carol.chat.acceptInvites();
+    const [gd] = await dave.chat.acceptInvites();
+    await g.setPolicy({ ...g.policy, admins: [bob.identity.fingerprint, carol.identity.fingerprint] });
+    for (const x of [gc!, gd!, g]) await x.sync();
+    // dave (no admin) writes a commit entry whose GroupInfo says bob alone runs the group, at a
+    // later epoch, signed by dave's own device.
+    const cs = await ciphersuite();
+    const ds = (gd as unknown as { state: mls.ClientState }).state;
+    const exts = ds.groupContext.extensions.filter((e) => (e.extensionType as unknown) !== POLICY_EXTENSION);
+    const forged = { ...ds, groupContext: { ...ds.groupContext, epoch: ds.groupContext.epoch + 5n, extensions: [...exts, encodePolicy({ ...gd!.policy, admins: [bob.identity.fingerprint] }) as never] } };
+    const gi = await mls.createGroupInfoWithExternalPubAndRatchetTree(forged as mls.ClientState, [], cs);
+    const raw = await dave.provider.orderedLog.read(g.space, 0);
+    const prev = b64(await sha256(raw[raw.length - 1]!));
+    const entry = { v: 1, i: raw.length, prev, kind: 'commit', epoch: String(forged.groupContext.epoch), mls: b64(new Uint8Array([1, 2, 3])), gi: b64(mls.encodeMlsMessage({ wireformat: 'mls_group_info', version: 'mls10', groupInfo: gi })) };
+    expect(await dave.provider.orderedLog.append(g.space, raw.length, jsonBytes(entry))).toBe('ok');
+
+    const bob2 = await reset(w, bob);
+    expect(await spacesRunByLostKeys(bob2.provider, bob.address, bob2.identity.fingerprint)).toEqual([]);
   });
 
   it('a device of a key reset elsewhere stops changing the group', async () => {
