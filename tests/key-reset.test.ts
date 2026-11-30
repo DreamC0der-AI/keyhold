@@ -1,4 +1,7 @@
-// A person resets their key (lost recovery code): same address, new root key and directory.
+// A person resets their key (lost recovery code and passkey): same address, new root key and
+// directory. A new key in the directory proves nothing (whoever holds the GitHub account can
+// publish one), so nobody's app acts on it by itself: it is reported, and a person's invite lets
+// the new key in.
 import { describe, expect, it } from 'vitest';
 import * as mls from 'ts-mls';
 import { MemoryWorld } from '../src/storage/index.js';
@@ -19,7 +22,7 @@ const fresh = (c: Chat) => ((c.opts as { directoryMaxAgeMs: number }).directoryM
 const of = <T extends GroupEvent['type']>(events: GroupEvent[], type: T) => events.filter((e) => e.type === type) as Extract<GroupEvent, { type: T }>[];
 
 describe('key reset', () => {
-  it('an admin removes the old key by itself; inviting the new key brings them back', async () => {
+  it('nothing happens by itself: the old key stays; inviting the new key swaps it in', async () => {
     const w = new MemoryWorld({ ownerManagedSpaces: true });
     const [bob, carol, dave] = [await makeUser(w.session('mem:bob'), 'mem:bob'), await makeUser(w.session('mem:carol'), 'mem:carol'), await makeUser(w.session('mem:dave'), 'mem:dave')];
     const g = await bob.chat.createGroup('group', 'Club');
@@ -35,19 +38,16 @@ describe('key reset', () => {
     fresh(carol.chat);
     const rb = await g.sync();
     expect(of(rb.events, 'key-reset')).toEqual([{ type: 'key-reset', fingerprint: oldDave, address: dave.address }]);
-    expect(of(rb.events, 'left')).toMatchObject([{ address: dave.address, by: { address: bob.address } }]);
-    expect(g.members().map((m) => m.address).sort()).toEqual([bob.address, carol.address].sort());
+    expect(of(rb.events, 'left')).toEqual([]);
+    expect(g.members().map((m) => m.address).sort()).toEqual([bob.address, carol.address, dave.address].sort());
     expect(g.active).toBe(true);
-    // The repo access goes with it (the owner's app reconciles).
-    expect((await bob.provider.channel.members(g.space)).active).not.toContain(dave.address);
-    // carol reads bob's removal before her own directory check: she sees dave removed by bob,
-    // and his directory tells why.
+    expect((await bob.provider.channel.members(g.space)).active).toContain(dave.address);
     const rc = await gc!.sync();
-    expect(of(rc.events, 'left')).toMatchObject([{ address: dave.address, by: { address: bob.address } }]);
-    await carol.registry.lookup(dave.address);
-    expect(carol.registry.isResetRoot(oldDave, dave.address)).toBe(true);
+    expect(of(rc.events, 'key-reset')).toEqual([{ type: 'key-reset', fingerprint: oldDave, address: dave.address }]);
+    expect(of(rc.events, 'left')).toEqual([]);
     // Reported once.
     expect(of((await g.sync()).events, 'key-reset')).toEqual([]);
+    expect(of((await g.sync()).events, 'left')).toEqual([]);
 
     // Inviting the new key needs a person to accept it first.
     await expect(g.invite(dave.address)).rejects.toMatchObject({ code: 'key_changed' });
@@ -60,7 +60,8 @@ describe('key reset', () => {
     expect(gd2).toBeDefined();
     await g.send({ t: 'text', body: 'welcome back' });
     expect(texts(await gd2!.sync())).toEqual(['welcome back']);
-    expect(g.members().find((m) => m.address === dave.address)!.fingerprint).toBe(dave2.identity.fingerprint);
+    expect(g.members().filter((m) => m.address === dave.address).map((m) => m.fingerprint)).toEqual([dave2.identity.fingerprint]);
+    expect(of((await gc!.sync()).events, 'left')).toMatchObject([{ address: dave.address, by: { address: bob.address } }]);
   });
 
   it('inviting the new key before the cleanup ran takes the old key out first (a DM keeps its two seats)', async () => {
@@ -82,7 +83,7 @@ describe('key reset', () => {
     expect(g.members().map((m) => m.fingerprint).sort()).toEqual([bob.identity.fingerprint, alice2.identity.fingerprint].sort());
   });
 
-  it('when the only admin resets, every member ends the group by itself, and the new key finds it to delete', async () => {
+  it('when the only admin resets, the group goes on (nobody can manage it), and the new key finds it to delete', async () => {
     const w = new MemoryWorld({ ownerManagedSpaces: true });
     const [bob, carol, dave] = [await makeUser(w.session('mem:bob'), 'mem:bob'), await makeUser(w.session('mem:carol'), 'mem:carol'), await makeUser(w.session('mem:dave'), 'mem:dave')];
     const g = await bob.chat.createGroup('group', 'Club');
@@ -102,19 +103,17 @@ describe('key reset', () => {
     fresh(dave.chat);
     for (const x of [gc!, gd!]) {
       const r = await x.sync();
-      expect(of(r.events, 'admins-reset')).toEqual([{ type: 'admins-reset', admins: [bob.address] }]);
-      expect(x.active).toBe(false);
-      expect(x.endedByReset).toBe(true);
-      await expect(x.send({ t: 'text', body: 'anyone?' })).rejects.toMatchObject({ code: 'not_member' });
+      expect(of(r.events, 'key-reset')).toEqual([{ type: 'key-reset', fingerprint: bob.identity.fingerprint, address: bob.address }]);
+      expect(of(r.events, 'admins-reset')).toEqual([]);
+      expect(x.active).toBe(true);
+      expect(x.endedByReset).toBe(false);
     }
-    // Nothing more happens there, even if something shows up (bob's old device still writes).
-    await g.send({ t: 'text', body: 'from the old key' });
-    expect(texts(await gc!.sync())).toEqual([]);
-    expect((await gc!.sync()).events).toEqual([]);
-    // In carol's own group, carol (the admin) takes bob's old key out instead.
+    // The members still talk (and so would the old key, if it was really bob's).
+    await gc!.send({ t: 'text', body: 'still here' });
+    expect(texts(await gd!.sync())).toEqual(['still here']);
+    // In carol's own group, nothing happens by itself either.
     const ro = await other.sync();
-    expect(of(ro.events, 'left')).toMatchObject([{ address: bob.address }]);
-    expect(other.active).toBe(true);
+    expect(of(ro.events, 'left')).toEqual([]);
 
     expect(await spacesRunByLostKeys(bob2.provider, bob.address, bob2.identity.fingerprint)).toEqual([g.space]);
     // Before the reset, the same check finds nothing to delete.
@@ -133,7 +132,7 @@ describe('key reset', () => {
     fresh(carol.chat);
     const r = await gc!.sync();
     expect(of(r.events, 'admins-reset')).toEqual([]);
-    expect(of(r.events, 'left')).toMatchObject([{ address: bob.address, by: { address: carol.address } }]);
+    expect(of(r.events, 'left')).toEqual([]);
     expect(gc!.active).toBe(true);
   });
 

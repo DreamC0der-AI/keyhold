@@ -379,6 +379,12 @@ describe('personal synced store (box 12) and root backup (box 9)', () => {
     const back = (await restoreRootKey(p.vault, K, 'acc1'))!;
     expect(Buffer.from(back.publicKey).equals(Buffer.from(root.publicKey))).toBe(true);
     await expect(restoreRootKey(p.vault, K, 'other-account')).rejects.toMatchObject({ code: 'decrypt_failed' });
+    // A second copy under its own name, sealed with another key (e.g. a passkey's): both open.
+    const K2 = await k();
+    await backupRootKey(p.vault, K2, 'acc1', root, 'root-passkey');
+    expect(Buffer.from((await restoreRootKey(p.vault, K2, 'acc1', 'root-passkey'))!.publicKey).equals(Buffer.from(root.publicKey))).toBe(true);
+    expect(Buffer.from((await restoreRootKey(p.vault, K, 'acc1'))!.publicKey).equals(Buffer.from(root.publicKey))).toBe(true);
+    expect(await restoreRootKey(p.vault, K2, 'acc1', 'none')).toBeUndefined();
     // the restored root can certify a new device in the directory
     const writer = new DirectoryWriter(p.directory, w.addr('alice'));
     const { issueDeviceCertificate } = await import('../src/chat/index.js');
