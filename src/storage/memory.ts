@@ -250,6 +250,11 @@ function memorySession(w: MemoryWorld, self: Address): StorageProvider {
         s.log.push(copy(entry));
         return 'ok';
       },
+      async restore(ref, index, entry) {
+        const s = space(ref);
+        if (index > s.log.length) throw new KeyholdError('conflict', 'restore would leave a gap');
+        s.log[index] = copy(entry);
+      },
     },
     mailbox: {
       newId() {

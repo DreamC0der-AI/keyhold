@@ -51,7 +51,9 @@ describe('rejoin only from a GroupInfo that could be the group', () => {
     const t = await trigger(g, oldGi);
     expect(await carol.provider.orderedLog.append(g.space, t.index, t.bytes)).toBe('ok');
     const r = await gc.sync();
-    expect(r.events).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'rejected', reason: expect.stringContaining('could not rejoin') })]));
+    // A copy of an earlier GroupInfo is no new step: it is ignored, never rejoined from.
+    expect(r.events).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'rejected', index: t.index })]));
+    expect(r.events.some((e) => e.type === 'moved')).toBe(false);
     expect(gc.members().map((m) => m.address)).not.toContain(eve.address);
     // The group goes on, and eve's saved state opens nothing new.
     await gc.send({ t: 'text', body: 'secret for the group' });

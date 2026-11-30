@@ -28,6 +28,7 @@ export type KeyholdErrorCode =
   | 'not_found'
   | 'unsupported' // the storage provider lacks a capability this feature needs
   | 'rewrite_detected' // a hash-chained log or directory was rewritten
+  | 'unsafe_join' // the group's log is split (a key fork no admin settled yet, or not the invite's): not joined
   | 'key_changed' // a contact's root identity key differs from the pinned one
   | 'bad_signature'
   | 'policy_rejected' // the group policy forbids this change

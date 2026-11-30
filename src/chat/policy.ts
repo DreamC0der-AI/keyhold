@@ -75,6 +75,11 @@ export interface InviteTicket {
   by: DeviceCertificate;
   expiresAt: number;
   nonce: string;
+  /**
+   * The log entry the group was at when the ticket was made (index and hash): the invitee joins
+   * only a log that still holds it, on a branch that descends from it (see branches.ts).
+   */
+  head?: { i: number; h: string };
   sig: string;
 }
 

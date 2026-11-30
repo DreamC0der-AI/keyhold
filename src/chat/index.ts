@@ -8,4 +8,5 @@ export * from './messages.js';
 export * from './group.js';
 export * from './personal.js';
 export * from './backup.js';
+export { PARENT_EXTENSION, parentExtension, type ParentLink } from './branches.js';
 export { KeyholdError, type KeyholdErrorCode } from '../util/errors.js';

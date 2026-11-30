@@ -345,8 +345,11 @@ describe('replay and rollback (already handled)', () => {
     const { w, g, gc } = await threeMembers();
     await g.rotate();
     await gc.sync();
-    w.spaces.get(g.space)!.log.pop();
+    const log = w.spaces.get(g.space)!.log;
+    log.pop();
     await expect(gc.sync()).rejects.toMatchObject({ code: 'rewrite_detected' });
+    const r = await gc.sync();
+    expect(r.events).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'history-rewritten', at: log.length })]));
   });
 
   it('replacing a pinned directory with one of another root is flagged as a key change, not trusted', async () => {
