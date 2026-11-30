@@ -58,6 +58,21 @@ import {
   POLICY_EXTENSION,
 } from './policy.js';
 import { decodeAppMessage, encodeAppMessage, newMessageId, type AppContent, type AppMessage, type AttachmentRef } from './messages.js';
+import {
+  addNode,
+  type BranchNode,
+  adminsAt,
+  ancestors,
+  cutOf,
+  decide,
+  emptyBranches,
+  genesisAdmins,
+  kidsOf,
+  parentExtension,
+  walk,
+  type Branches,
+  type ParentLink,
+} from './branches.js';
 
 export const CIPHERSUITE: mls.CiphersuiteName = 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519';
 const DAY = 86_400_000;
@@ -126,9 +141,23 @@ interface LogEntry {
    * accepted (ms, the joiner's clock). Others show "joined" at this time, not when they noticed.
    */
   at?: number;
+  /** Proposals only: the entry that created the epoch it is built on (commits say it in `gi`). */
+  parent?: number;
 }
 
 const hashEntry = async (b: Bytes) => b64(await sha256(b));
+const parseEntry = (b: Bytes): LogEntry | undefined => {
+  try {
+    return parseJsonBytes<LogEntry>(b, 'log entry');
+  } catch {
+    return undefined;
+  }
+};
+/** How often a device checks the whole log for changes to entries it already processed. */
+const FULL_CHECK_MS = 6 * 60 * 60 * 1000;
+/** Our recent messages kept to send again after a move to the admins' branch (see `moved`). */
+const SENT_LOG_MS = 3 * DAY;
+const SENT_LOG_MAX = 200;
 const canonical = (v: unknown) => canonicalJson(v);
 
 function encodeMsg(m: mls.MLSMessage): Uint8Array {
@@ -141,8 +170,9 @@ function decodeMsg(b: Uint8Array): mls.MLSMessage {
   return d[0];
 }
 
-async function groupInfoBytes(state: mls.ClientState, cs: mls.CiphersuiteImpl) {
-  const gi = await mls.createGroupInfoWithExternalPubAndRatchetTree(state, [], cs);
+/** `parent`: the log entry this epoch was built on, signed into the GroupInfo (see branches.ts). */
+async function groupInfoBytes(state: mls.ClientState, cs: mls.CiphersuiteImpl, parent?: ParentLink) {
+  const gi = await mls.createGroupInfoWithExternalPubAndRatchetTree(state, parent ? [parentExtension(parent)] : [], cs);
   return b64(encodeMsg({ wireformat: 'mls_group_info', version: 'mls10', groupInfo: gi }));
 }
 
@@ -231,6 +261,18 @@ interface GroupMeta {
   undelivered?: StoredMessage[];
   /** Application-message generations seen, by "epoch:senderLeaf", to notice dropped messages. */
   gens?: Record<string, GenTrack>;
+  /** The tree of steps in the log (see branches.ts). Built from the whole log once when missing. */
+  branches?: Branches;
+  /** Index of the log entry that created our current epoch: where we are in `branches`. */
+  head?: number;
+  /** A branch we couldn't move to (our device isn't in it): not tried again. */
+  moveFailed?: number;
+  /** Log entries we processed changed or went missing, from this index: nothing is applied until it is back. */
+  rewritten?: { at: number };
+  /** People already reported as splitting this group's keys (`split` events). */
+  splitSeen?: string[];
+  /** Our recent messages and the step they were encrypted on: sent again if we leave that branch. */
+  sentLog?: { message: AppMessage; head: number; at: number }[];
 }
 
 interface OutboxItem {
@@ -444,7 +486,25 @@ export type GroupEvent =
   | { type: 'removed'; by?: Remover }
   | { type: 'rotated'; epoch: bigint }
   /** The channel no longer lets this account in. Usually follows a removal. */
-  | { type: 'access-lost' };
+  | { type: 'access-lost' }
+  /**
+   * Someone split this group's keys on purpose, as the log shows: they forked it more than once,
+   * or carried on with their branch after an admin had settled it, or rewrote history. Every
+   * member's app sees the same. Reported once per person. An admin can `removeSplitter` them.
+   */
+  | { type: 'split'; fingerprint: string; address: Address }
+  /**
+   * This device was on a branch of the group the admins aren't on, and moved to theirs. `resent`:
+   * how many of our messages from the old branch went out again (the others never got them).
+   */
+  | { type: 'moved'; resent: number }
+  /**
+   * Log entries this device already processed changed or vanished (from index `at`): someone
+   * rewrote the history. Nothing more is applied until it is back (`history-restored`); messages
+   * still work. Any member with a copy can put it back with `repairHistory`. Reported once.
+   */
+  | { type: 'history-rewritten'; at: number }
+  | { type: 'history-restored' };
 
 export interface SyncResult {
   messages: ReceivedMessage[];
@@ -565,6 +625,7 @@ export class Chat {
     await dev.keystore.delete(`chat/group/${groupId}`);
     await dev.ephemeral.delete(`chat/state/${groupId}`);
     await dev.ephemeral.delete(`chat/pending/${groupId}`);
+    for (const k of await dev.ephemeral.keys(`chat/log/${groupId}/`)) await dev.ephemeral.delete(k);
   }
 
   get identity() {
@@ -675,6 +736,9 @@ export class Chat {
     }
     const meta = this.newMeta(rec.groupId, rec.space!, 1, hash, rec.name);
     meta.ownEntries.push(0);
+    meta.branches = emptyBranches();
+    if (await addNode(meta.branches, parseEntry(bytes)!, [], await ciphersuite())) meta.head = 0;
+    await this.opts.device.ephemeral.put(`chat/log/${rec.groupId}/0`, bytes);
     const g = new Group(this, meta, state ?? this.decodeState(unb64(rec.state)));
     // Our first entry went into an empty log just now: the space holds nothing we don't know.
     if (wrote) g.justCreated();
@@ -785,7 +849,13 @@ export class Chat {
    * Join one space: with a Welcome (offline add), as another device of a member (self-join),
    * or with a valid ticket for this address. Returns undefined when nothing lets us in.
    */
-  join(space: SpaceRef, opts: { acceptedAt?: number } = {}): Promise<Group | undefined> {
+  /**
+   * `checkpoint`: a step this person's other device saw in this group (`Group.checkpoint`): join
+   * only a log that holds it, on a branch descending from it. Throws `unsafe_join` when the log is
+   * split in a way no admin settled yet (or doesn't hold the checkpoint or the invite's step):
+   * try again later, as an admin's app settles it by itself.
+   */
+  join(space: SpaceRef, opts: { acceptedAt?: number; checkpoint?: { i: number; h: string } } = {}): Promise<Group | undefined> {
     // Two joins of one space must never both succeed: each would hold its own copy of the group
     // state, both would commit, and each copy rejects the other's commits, so the device forks off
     // the group. A join that overlaps one in flight shares its result; a space already joined
@@ -795,7 +865,7 @@ export class Chat {
     let run = this.joining.get(space);
     if (!run) {
       if (opts.acceptedAt !== undefined) this.acceptedAt.set(space, opts.acceptedAt);
-      run = this.joinNow(space).finally(() => {
+      run = this.joinNow(space, opts.checkpoint).finally(() => {
         this.joining.delete(space);
         this.acceptedAt.delete(space);
       });
@@ -809,7 +879,7 @@ export class Chat {
     return undefined;
   }
 
-  private async joinNow(space: SpaceRef): Promise<Group | undefined> {
+  private async joinNow(space: SpaceRef, checkpoint?: { i: number; h: string }): Promise<Group | undefined> {
     const p = this.provider;
     const cs = await ciphersuite();
     const tag = await recipientTag(this.identity.address);
@@ -848,7 +918,9 @@ export class Chat {
       const raw = await p.orderedLog.read(space, 0);
       if (raw.length === 0) return undefined;
       const scan = await scanLog(raw);
-      const giMsg = decodeMsg(unb64(scan.lastGi));
+      const built = await buildBranches(raw);
+      const step = await this.joinStep(built, scan, drops, checkpoint);
+      const giMsg = decodeMsg(unb64(step.gi));
       if (giMsg.wireformat !== 'mls_group_info') throw new KeyholdError('bad_format', 'bad GroupInfo');
       const gi = giMsg.groupInfo;
       const groupId = gi.groupContext.groupId;
@@ -887,13 +959,16 @@ export class Chat {
         kind: 'commit',
         epoch: String(newState.groupContext.epoch),
         mls: b64(encodeMsg({ wireformat: 'mls_public_message', version: 'mls10', publicMessage })),
-        gi: await groupInfoBytes(newState, cs),
+        gi: await groupInfoBytes(newState, cs, step.at !== undefined ? { i: step.at, h: scan.hashes[step.at]! } : undefined),
         at: this.acceptedTime(space),
       };
       const bytes = jsonBytes(entry);
       if ((await p.orderedLog.append(space, index, bytes)) !== 'ok') continue; // someone committed first: retry on the new epoch
       const meta = this.newMeta(b64(groupId), space, index + 1, await hashEntry(bytes));
       meta.hashes = [...scan.hashes, meta.lastHash];
+      meta.branches = built.br;
+      if (await addNode(built.br, entry, scan.hashes, cs)) meta.head = index;
+      for (const [i, b] of [...raw, bytes].entries()) await this.opts.device.ephemeral.put(`chat/log/${meta.groupId}/${i}`, b);
       meta.ownEntries.push(index);
       meta.usedNonces = [...scan.usedNonces];
       const t = decodeTicket(ticketBytes);
@@ -911,6 +986,40 @@ export class Chat {
       return g;
     }
     throw new KeyholdError('conflict', 'the group kept changing while joining; try again');
+  }
+
+  /**
+   * The step to join from: the newest step of the admins' branch (see branches.ts), starting from
+   * the newest checkpoint someone we trust gave us (an invite ticket's, or our own device's) or
+   * from the trusted cut. Throws `unsafe_join` when that branch is split with no admin step
+   * since, or a checkpoint is not in the log. Logs from before parent links with no trusted
+   * linked step yet: the newest GroupInfo, as before.
+   */
+  private async joinStep(built: { br: Branches; hashes: string[] }, scan: LogScan, drops: { id: string; data: Bytes }[], checkpoint?: { i: number; h: string }) {
+    const { br, hashes } = built;
+    const cs = await ciphersuite();
+    const trusted = new Set([...genesisAdmins(br), this.identity.fingerprint]);
+    const points: { i: number; h: string }[] = checkpoint ? [checkpoint] : [];
+    if (br.groupId) {
+      const gid = unb64(br.groupId);
+      for (const d of drops) {
+        const t = decodeTicket(d.data);
+        if (!t || t.to !== this.identity.address) continue;
+        const v = await verifyTicket(t, gid, this.now(), (pk, m, sg) => cs.signature.verify(pk, m, sg));
+        if (!v) continue;
+        trusted.add(v.issuerRoot);
+        if (t.head && Number.isInteger(t.head.i) && typeof t.head.h === 'string') points.push(t.head);
+      }
+    }
+    const cp = points.sort((a, b) => b.i - a.i)[0];
+    if (cp && hashes[cp.i] !== cp.h) throw new KeyholdError('unsafe_join', "the group's log doesn't hold the step the invitation names");
+    const cut = cutOf(br, trusted);
+    const start = cp && br.nodes[cp.i] && (cut === undefined || cp.i >= cut) ? cp.i : cut;
+    if (start === undefined) return { gi: scan.lastGi, at: undefined };
+    const w = walk(br, kidsOf(br), start);
+    if (w.undecided !== undefined) throw new KeyholdError('unsafe_join', "this group's keys are split and no admin has settled it yet");
+    const e = parseJsonBytes<LogEntry>(scan.raw[w.head]!, 'log entry');
+    return { gi: e.gi!, at: w.head };
   }
 
   /**
@@ -986,6 +1095,11 @@ export class Chat {
       if (key.startsWith('chat/kp/')) await eph.delete(key);
       const meta = this.newMeta(b64(state.groupContext.groupId), space, at + 1, scan.hashes[at]!);
       meta.hashes = scan.hashes.slice(0, at + 1);
+      // The Welcome's signer (who added us) vouches for this step: we start from it.
+      const built = await buildBranches(raw.slice(0, at + 1));
+      meta.branches = built.br;
+      if (built.br.nodes[at]) meta.head = at;
+      for (let i = 0; i <= at; i++) await eph.put(`chat/log/${meta.groupId}/${i}`, raw[i]!);
       // Only tickets burned up to the add: later entries are replayed and burn their own.
       meta.usedNonces = [...(await scanLog(raw.slice(0, at + 1))).usedNonces];
       meta.mailCursor = undefined; // messages after the add are readable; older ones are skipped
@@ -1265,6 +1379,7 @@ interface LogScan {
   lastGi: string;
   usedNonces: Set<string>;
   epochIndex: Map<string, number>;
+  raw: Bytes[];
 }
 
 function giEpoch(gi: string): bigint | undefined {
@@ -1322,7 +1437,23 @@ async function scanLog(raw: Bytes[]): Promise<LogScan> {
     }
   }
   if (!lastGi) throw new KeyholdError('bad_format', 'log has no GroupInfo');
-  return { hashes, lastHash: prev, lastGi, usedNonces, epochIndex };
+  return { hashes, lastHash: prev, lastGi, usedNonces, epochIndex, raw };
+}
+
+/** The tree of steps (see branches.ts) of a whole log, and its entry hashes. */
+async function buildBranches(raw: Bytes[]): Promise<{ br: Branches; hashes: string[] }> {
+  const cs = await ciphersuite();
+  const br = emptyBranches();
+  const hashes: string[] = [];
+  let prev = '';
+  for (let i = 0; i < raw.length; i++) {
+    const h = await hashEntry(raw[i]!);
+    const e = parseEntry(raw[i]!);
+    if (e && e.v === 1 && e.i === i && e.prev === prev) await addNode(br, e, hashes, cs);
+    hashes.push(h);
+    prev = h;
+  }
+  return { br, hashes };
 }
 
 /**
@@ -1718,6 +1849,12 @@ export class Group {
     // saved with it, so a retry posts the very same message and our own copy is never foreign.
     this.meta.outbox = [...(this.meta.outbox ?? []), ...batch];
     this.meta.ownHashes = [...(this.meta.ownHashes ?? []), ...batch.map((b) => b.hash)];
+    if (this.meta.head !== undefined) {
+      // Kept a while: if this branch turns out not to be the group's, they go out again (moved).
+      const now = this.chat.now();
+      const head = this.meta.head;
+      this.meta.sentLog = [...(this.meta.sentLog ?? []).filter((x) => now - x.at < SENT_LOG_MS), ...batch.map((b) => ({ message: b.message, head, at: now }))].slice(-SENT_LOG_MAX);
+    }
     if (fast) {
       const at = this.chat.now();
       this.meta.fastSent = [...(this.meta.fastSent ?? []), ...batch.map((b) => ({ message: b.message, epoch: b.epoch, at, hash: b.hash }))].slice(-MAX_FAST_SENT);
@@ -1964,7 +2101,8 @@ export class Group {
     for (const p of ok) {
       const tag = await recipientTag(p.address);
       if (welcome && p.kps.length) drops.push({ tag, data: welcome });
-      p.ticket = await signTicket({ group: this.meta.groupId, to: p.address, toRoot: p.view?.fingerprint, by: me.cert, expiresAt, nonce: b64(randomBytes(16)) }, (m) =>
+      const head = this.parentLink();
+      p.ticket = await signTicket({ group: this.meta.groupId, to: p.address, toRoot: p.view?.fingerprint, by: me.cert, expiresAt, nonce: b64(randomBytes(16)), ...(head ? { head } : {}) }, (m) =>
         cs.signature.sign(me.signKey, m),
       );
       drops.push({ tag, data: encodeTicket(p.ticket) });
@@ -2029,7 +2167,8 @@ export class Group {
   private async issueTicket(address: Address, toRoot: string | undefined, expiresAt: number) {
     const me = this.chat.identity;
     const cs = await ciphersuite();
-    const ticket = await signTicket({ group: this.meta.groupId, to: address, toRoot, by: me.cert, expiresAt, nonce: b64(randomBytes(16)) }, (m) =>
+    const head = this.parentLink();
+    const ticket = await signTicket({ group: this.meta.groupId, to: address, toRoot, by: me.cert, expiresAt, nonce: b64(randomBytes(16)), ...(head ? { head } : {}) }, (m) =>
       cs.signature.sign(me.signKey, m),
     );
     await this.chat.provider.dropBox.put(this.meta.space, await recipientTag(address), encodeTicket(ticket));
@@ -2272,7 +2411,7 @@ export class Group {
         kind: 'commit',
         epoch: String(res.newState.groupContext.epoch),
         mls: b64(encodeMsg(res.commit)),
-        gi: await groupInfoBytes(res.newState, cs),
+        gi: await groupInfoBytes(res.newState, cs, this.parentLink()),
         ...(this.meta.mailCursor !== undefined && res.welcome ? { mail: this.meta.mailCursor } : {}),
         ...(this.meta.freshLeaf && this.meta.acceptedAt !== undefined ? { at: this.meta.acceptedAt } : {}),
       };
@@ -2301,7 +2440,7 @@ export class Group {
         }
         this.state = res.newState;
         res.consumed.forEach(mls.zeroOutUint8Array);
-        await this.recordEntry(bytes, true);
+        await this.recordEntry(bytes, true, entry);
         this.diffMembers(before, this.buffered, removers);
         this.meta.sentSinceUpdate = 0;
         this.meta.lastUpdateAt = this.chat.now();
@@ -2323,7 +2462,15 @@ export class Group {
     for (let attempt = 0; attempt < 6; attempt++) {
       if (attempt > 0) await this.syncInner(false);
       const res = await mls.createProposal(this.state, false, p, cs);
-      const entry: LogEntry = { v: 1, i: this.meta.logNext, prev: this.meta.lastHash, kind: 'proposal', epoch: String(this.epoch), mls: b64(encodeMsg(res.message)) };
+      const entry: LogEntry = {
+        v: 1,
+        i: this.meta.logNext,
+        prev: this.meta.lastHash,
+        kind: 'proposal',
+        epoch: String(this.epoch),
+        mls: b64(encodeMsg(res.message)),
+        ...(this.meta.head !== undefined ? { parent: this.meta.head } : {}),
+      };
       const bytes = jsonBytes(entry);
       // As in commit: keep the would-be state until we know whether the append landed, so a
       // lost reply doesn't make the next sync read our own proposal as someone else's.
@@ -2343,9 +2490,16 @@ export class Group {
     throw new KeyholdError('conflict', 'the group kept changing; try again');
   }
 
-  private async recordEntry(bytes: Bytes, own: boolean) {
+  /** `entry`: our own entry (commit, rejoin), parsed: it goes into the tree of steps, as our step. */
+  private async recordEntry(bytes: Bytes, own: boolean, entry?: LogEntry) {
     const h = await hashEntry(bytes);
     if (own) this.meta.ownEntries.push(this.meta.logNext);
+    if (entry && this.meta.branches) {
+      const node = await addNode(this.meta.branches, entry, this.meta.hashes, await ciphersuite());
+      if (node && own) this.meta.head = entry.i;
+    }
+    // Our own copy of the log, to put back what someone rewrites (see repairHistory).
+    await this.chat.opts.device.ephemeral.put(this.logCopyKey(this.meta.logNext), bytes);
     this.meta.hashes[this.meta.logNext] = h;
     this.meta.lastHash = h;
     this.meta.logNext++;
@@ -2380,7 +2534,10 @@ export class Group {
     // The log is read while the mailbox is listed (they don't depend on each other: two round
     // trips at once, not one after the other), but applied after it, as before.
     const startedAt = this.chat.now();
-    const from = Math.max(0, this.meta.logNext - 1);
+    // Usually from the last entry we have (to see it unchanged). Now and then from the start, to
+    // see that no older entry changed either (and once, to build the tree of steps).
+    const full = !this.meta.branches || this.meta.head === undefined || !!this.meta.rewritten || startedAt - this.checkedAt > FULL_CHECK_MS;
+    const from = full ? 0 : Math.max(0, this.meta.logNext - 1);
     const logRead = p.orderedLog.read(space, from);
     logRead.catch(() => undefined); // handled where it is awaited; not if the mailbox fails first
     // Mailbox first, bucketed by epoch, so each message is opened with the right epoch's keys.
@@ -2429,18 +2586,41 @@ export class Group {
     // Log: verify that what we already processed is unchanged, then apply new entries.
     const raw = await logRead;
     if (this.meta.logNext > 0) {
-      const first = raw[0];
-      const known = this.meta.hashes[from] ?? (from === this.meta.logNext - 1 ? this.meta.lastHash : undefined);
-      if (!first || (known && (await hashEntry(first)) !== known)) throw new KeyholdError('rewrite_detected', `the log of ${space} was rewritten`);
+      const bad = await this.rewrittenAt(raw, from);
+      if (bad !== undefined && !this.meta.rewritten && this.suspectAt !== bad) {
+        // Seen once: maybe a storage read a moment behind. Reported if the next sync sees it too.
+        this.suspectAt = bad;
+        throw new KeyholdError('rewrite_detected', `the log of ${space} changed at entry ${bad}`);
+      }
+      this.suspectAt = undefined;
+      if (bad !== undefined) {
+        // Someone changed history we already followed. Follow nothing until it is back; messages
+        // on our epoch still open (they are the real branch's).
+        if (!this.meta.rewritten) {
+          this.meta.rewritten = { at: bad };
+          out.events.push({ type: 'history-rewritten', at: bad });
+        }
+        await this.drainPending(out, (ep) => BigInt(ep) <= this.epoch);
+        await this.persist();
+        return out;
+      }
+      if (this.meta.rewritten) {
+        delete this.meta.rewritten;
+        out.events.push({ type: 'history-restored' });
+      }
+      if (full) this.checkedAt = startedAt;
     }
+    if (full) await this.ensureBranches(raw);
+    const br = this.meta.branches;
+    const cs = await ciphersuite();
     const pendingKey = `chat/pending/${this.meta.groupId}`;
     const pendingRaw = await this.chat.opts.device.ephemeral.get(pendingKey);
     const pendingCommit = pendingRaw ? parseJsonBytes<{ hash: string; state: string; leaving?: boolean }>(pendingRaw) : undefined;
-    for (const bytes of raw.slice(this.meta.logNext > 0 ? 1 : 0)) {
+    for (const bytes of raw.slice(this.meta.logNext > 0 ? this.meta.logNext - from : 0)) {
       if (pendingCommit && (await hashEntry(bytes)) === pendingCommit.hash) {
         // Our own commit from before a crash: adopt the state we prepared for it.
         this.state = this.chat.decodeState(unb64(pendingCommit.state));
-        await this.recordEntry(bytes, true);
+        await this.recordEntry(bytes, true, parseEntry(bytes));
         await this.chat.opts.device.ephemeral.delete(pendingKey);
         if (pendingCommit.leaving) {
           // Our leave landed before the reply was lost: finish leaving.
@@ -2464,7 +2644,8 @@ export class Group {
         continue;
       }
       await this.drainPending(out, (ep) => ep === String(this.epoch));
-      if (this.active) await this.applyEntry(e, out);
+      const node = br ? await addNode(br, e, this.meta.hashes, cs) : undefined;
+      if (this.active) await this.applyEntry(e, out, node);
       await this.recordEntry(bytes, false);
       if (!this.active) break;
     }
@@ -2630,27 +2811,39 @@ export class Group {
     }
   }
 
-  private async applyEntry(e: LogEntry, out: SyncResult) {
+  /**
+   * Apply one log entry. `node`: its place in the tree of steps (undefined when it creates no step
+   * anyone may follow). Only a step built on our own (`head`) is ours to judge, and the first
+   * valid one wins: a bad one, or one we can't open, is answered with a step of our own (heal).
+   * Steps on other branches are never followed from here; see `branchCheck`.
+   */
+  private async applyEntry(e: LogEntry, out: SyncResult, node?: BranchNode) {
     if (e.kind === 'genesis' || !e.mls) return;
     const cs = await ciphersuite();
     const before = this.members();
-    const msg = decodeMsg(unb64(e.mls));
+    const ignore = (reason: string) => void out.events.push({ type: 'rejected', index: e.i, reason });
+    if (e.kind === 'commit') {
+      if (!node) return ignore('no valid GroupInfo, or not built on a step in the log');
+      if (this.meta.head !== undefined && node.p !== this.meta.head) {
+        const mine = this.meta.branches ? ancestors(this.meta.branches, this.meta.head) : new Set<number>();
+        return ignore(mine.has(node.p) ? `a late step on entry ${node.p} (lost race)` : `a step on another branch (entry ${node.p})`);
+      }
+    } else if (e.parent !== undefined && this.meta.head !== undefined && e.parent !== this.meta.head) {
+      return ignore('a proposal on another branch');
+    }
+    let msg: mls.MLSMessage;
+    try {
+      msg = decodeMsg(unb64(e.mls));
+    } catch {
+      return ignore('not an MLS message');
+    }
     const reject = (reason: string) => {
       out.events.push({ type: 'rejected', index: e.i, reason });
       if (e.kind === 'commit') this.meta.needsHeal = true;
     };
-    // A commit we can't even process (built on another epoch, or on another branch of this one):
-    // not a bad commit to answer with our own, which the others couldn't process either, so both
-    // sides would keep committing forever. If it is newer than our state, the group went on
-    // without us: rejoin from it. An older one (a lagging branch) is ignored.
-    const cannotFollow = (reason: string, builtOn: bigint) => {
-      out.events.push({ type: 'rejected', index: e.i, reason });
-      if (e.kind === 'commit' && e.gi && builtOn >= this.epoch) {
-        // Kept until the rejoin happens: if the GroupInfo turns out not to be a safe place to
-        // rejoin (see rejoinProblem), a pending heal must still go out.
-        this.meta.rejoin = { at: e.i, gi: e.gi };
-      }
-    };
+    // Built on our step but not openable: broken on purpose, or our keys are. Either way not ours
+    // to follow: heal on our own step (if it was us, the admins' branch brings us back).
+    const cannotFollow = (reason: string) => (e.kind === 'commit' ? reject(reason) : ignore(reason));
     if (msg.wireformat !== 'mls_private_message' && msg.wireformat !== 'mls_public_message') return reject('not a handshake message');
     // Rule shared with joiners (scanLog): a ticket is burned the first time it appears in any
     // external commit in the log, whether or not that commit is accepted.
@@ -2660,7 +2853,7 @@ export class Group {
       if (t0 && !used.has(t0.nonce)) this.meta.usedNonces.push(t0.nonce);
     }
     const epoch = msg.wireformat === 'mls_private_message' ? msg.privateMessage.epoch : msg.publicMessage.content.epoch;
-    if (epoch !== this.epoch) return cannotFollow(`built on epoch ${epoch}, we are at ${this.epoch}`, epoch);
+    if (epoch !== this.epoch) return ignore(`built on epoch ${epoch}, we are at ${this.epoch}`);
 
     const members = leaves(this.state);
     let joiner: { leaf: MemberLeaf; ticket?: VerifiedTicket } | undefined;
@@ -2711,7 +2904,7 @@ export class Group {
       result = await mls.processMessage(msg, this.state, mls.emptyPskIndex, callback, cs);
     } catch (err) {
       // Policy and succession verdicts don't throw: this is a commit our keys can't open or check.
-      return cannotFollow((err as Error).message, epoch);
+      return cannotFollow((err as Error).message);
     }
     if (result.kind !== 'newState' || result.actionTaken === 'reject' || !verdict.ok) return reject(verdict.reason ?? 'rejected');
     // The committer's new path leaf (and any update) replaces a leaf in place: it must stay the
@@ -2723,6 +2916,7 @@ export class Group {
     if (e.kind === 'commit') {
       this.meta.needsHeal = false;
       this.meta.rejoin = undefined;
+      this.meta.head = e.i;
     }
 
     const removers = removersOf(members, removes);
@@ -2780,6 +2974,7 @@ export class Group {
     const me = this.chat.identity.fingerprint;
     const mayActOn = (l: MemberLeaf) => this.policy.admins.includes(me) || l.root === me;
     const revokedNow = () => leaves(this.state).filter((l) => l.leafIndex !== this.myLeaf && registry.isRevoked(l.device, l.address) && mayActOn(l));
+    this.branchCheck(out);
     if (this.meta.rejoin) await this.rejoinNow(out);
     const pendingProposals = Object.keys(this.state.unappliedProposals).length > 0;
     if (revokedNow().length || pendingProposals || this.meta.needsHeal || this.meta.freshLeaf) {
@@ -2858,21 +3053,31 @@ export class Group {
   }
 
   /**
-   * Rejoin the group from the newest GroupInfo with an external commit that replaces this device's
-   * own leaf (resync). For a device left on a branch the others don't follow: committing there
-   * would only grow the fork. Messages sent on the other branch before this are lost to it.
+   * Move to the admins' branch (`meta.rejoin`, set by branchCheck): an external commit from the
+   * head of that branch that replaces this device's own leaf (resync). Committing on our own branch
+   * would only grow the fork. What we sent on the branch we leave goes out again afterwards.
    */
   private async rejoinNow(out: SyncResult) {
     const cs = await ciphersuite();
     const p = this.chat.provider;
+    const oldHead = this.meta.head;
     const giveUp = (reason: string) => {
       out.events.push({ type: 'rejected', index: this.meta.rejoin?.at ?? this.meta.logNext, reason: `could not rejoin: ${reason}` });
+      if (this.meta.rejoin) this.meta.moveFailed = this.meta.rejoin.at;
       this.meta.rejoin = undefined;
     };
     for (let attempt = 0; attempt < 4; attempt++) {
-      if (attempt > 0) await this.syncInner(false);
+      if (attempt > 0) {
+        await this.syncInner(false);
+        this.branchCheck(out); // the branch may have gone on meanwhile
+      }
       const want = this.meta.rejoin;
       if (!want || !this.active) return;
+      if (!want.gi) {
+        const copy = await this.chat.opts.device.ephemeral.get(this.logCopyKey(want.at));
+        want.gi = (copy && parseEntry(copy)?.gi) || '';
+        if (!want.gi) return giveUp('no copy of that step');
+      }
       let gi: mls.GroupInfo;
       try {
         const m = decodeMsg(unb64(want.gi));
@@ -2885,8 +3090,14 @@ export class Group {
       const tree = ratchetTreeOfGroupInfo(gi);
       const untrusted = tree ? await this.chat.untrustedTree(tree, gi.signer) : 'no tree';
       if (untrusted) return giveUp(untrusted);
-      const problem = this.rejoinProblem(gi);
-      if (problem) return giveUp(problem);
+      let theirs: GroupPolicy;
+      try {
+        theirs = decodePolicy(gi.groupContext.extensions as never);
+      } catch {
+        return giveUp('the GroupInfo has no valid policy');
+      }
+      const banned = new Set([...this.policy.banned, ...theirs.banned].map((b) => b.device));
+      if (leavesOfGroupInfo(gi).some((l) => banned.has(l.device))) return giveUp('the GroupInfo has a banned device');
       const myDevice = b64(this.chat.identity.publicKey);
       // Not in the group on that branch: nothing to rejoin (an invitation brings us back).
       if (!leavesOfGroupInfo(gi).some((l) => l.device === myDevice)) return giveUp('this device is not in the group there');
@@ -2905,7 +3116,7 @@ export class Group {
         kind: 'commit',
         epoch: String(newState.groupContext.epoch),
         mls: b64(encodeMsg({ wireformat: 'mls_public_message', version: 'mls10', publicMessage })),
-        gi: await groupInfoBytes(newState, cs),
+        gi: await groupInfoBytes(newState, cs, { i: want.at, h: this.meta.hashes[want.at]! }),
         ...(this.meta.freshLeaf && this.meta.acceptedAt !== undefined ? { at: this.meta.acceptedAt } : {}),
       };
       const bytes = jsonBytes(entry);
@@ -2920,7 +3131,7 @@ export class Group {
       }
       const before = this.members();
       this.state = newState;
-      await this.recordEntry(bytes, true);
+      await this.recordEntry(bytes, true, entry);
       this.diffMembers(before, out);
       this.meta.rejoin = undefined;
       this.meta.needsHeal = false;
@@ -2934,54 +3145,249 @@ export class Group {
       await this.persist();
       await dev.ephemeral.delete(pendingKey);
       out.events.push({ type: 'rotated', epoch: this.epoch });
+      const resent = await this.resendFromBranch(oldHead, want.at);
+      out.events.push({ type: 'moved', resent });
       return;
     }
     giveUp('the group kept changing');
   }
 
   /**
-   * Why we must not rejoin from this GroupInfo; undefined when we may. Anyone who can write the
-   * log can put a GroupInfo there, so it only counts as "the group went on without us" when it
-   * could have come from the group we know:
-   * - it is newer than our state (an old one, replayed, would bring back removed people);
-   * - it is signed by a device that is a member in our state (not a removed one);
-   * - its rules are ours, or a change the signer may make under our rules (admins only);
-   * - the people in it are ours, or the signer may add and remove under our rules;
-   * - no device in it is banned.
-   * Otherwise this device stays where it is and reports it (a `rejected` event): a fork it
-   * can't safely leave is better than a group someone else wrote.
+   * Our messages encrypted on steps of the branch we just left (from `oldHead` back to where it
+   * meets `newBase`'s): the others never got them, so they go out again, with the same ids.
    */
-  private rejoinProblem(gi: mls.GroupInfo): string | undefined {
-    if (gi.groupContext.epoch <= this.epoch) return 'the GroupInfo is not newer than our state';
-    let theirs: GroupPolicy;
+  private async resendFromBranch(oldHead: number | undefined, newBase: number): Promise<number> {
+    const br = this.meta.branches;
+    const log = this.meta.sentLog;
+    if (!br || oldHead === undefined || !log?.length) return 0;
+    const kept = ancestors(br, newBase);
+    const left = new Set([...ancestors(br, oldHead)].filter((n) => !kept.has(n)));
+    const again = log.filter((s) => left.has(s.head) && !s.message.t.startsWith('sys.'));
+    this.meta.sentLog = log.filter((s) => !left.has(s.head));
+    if (!again.length) {
+      await this.persist();
+      return 0;
+    }
     try {
-      theirs = decodePolicy(gi.groupContext.extensions as never);
+      await this.encryptAndPost(
+        again.map(({ message: { fast: _f, ...m } }) => m as AppMessage),
+        false,
+      );
     } catch {
-      return 'the GroupInfo has no valid policy';
+      // Saved in the outbox: the app's usual retry (unsent messages) takes it from here.
     }
-    const ours = this.policy;
-    const mine = leaves(this.state);
-    const tree = leavesOfGroupInfo(gi);
-    const signer = tree.find((l) => l.leafIndex === gi.signer);
-    const signerHere = signer && mine.find((l) => l.device === signer.device && l.root === signer.root);
-    if (!signerHere) return 'the GroupInfo is signed by a device that is not a member here';
-    const admin = ours.admins.includes(signerHere.root);
-    if (canonical(theirs) !== canonical(ours)) {
-      if (!admin) return 'the GroupInfo changes the group rules';
-      if (theirs.kind !== ours.kind) return 'the GroupInfo changes the kind of chat';
+    return again.length;
+  }
+
+  // ---- Branches (key forks, see branches.ts) ----
+
+  /** When this device last checked the whole log against what it processed (this session only). */
+  private checkedAt = -Infinity;
+  /** A changed entry seen by the last sync, not yet reported (see syncInner). */
+  private suspectAt?: number;
+
+  private logCopyKey(i: number) {
+    return `chat/log/${this.meta.groupId}/${i}`;
+  }
+
+  /** The entry our epoch came from, as the parent link of our next step. */
+  private parentLink(): ParentLink | undefined {
+    const h = this.meta.head;
+    return h !== undefined && this.meta.hashes[h] ? { i: h, h: this.meta.hashes[h]! } : undefined;
+  }
+
+  /**
+   * Where this device is in the group's log (index and hash of the entry its epoch came from).
+   * Hand it to another device of the same person (for example in synced data) for `Chat.join`:
+   * that device then joins only a log that still holds it, on a branch that descends from it.
+   */
+  checkpoint(): { i: number; h: string } | undefined {
+    return this.parentLink();
+  }
+
+  /** First index from `from` whose entry differs from what we processed (or is gone); undefined: unchanged. */
+  private async rewrittenAt(raw: Bytes[], from: number): Promise<number | undefined> {
+    for (let i = from; i < this.meta.logNext; i++) {
+      const known = this.meta.hashes[i] || (i === this.meta.logNext - 1 ? this.meta.lastHash : '');
+      const r = raw[i - from];
+      if (!r) return i;
+      if (known && (await hashEntry(r)) !== known) return i;
     }
-    const rootsHere = new Set(mine.map((l) => l.root));
-    const rootsThere = new Set(tree.map((l) => l.root));
-    for (const r of rootsThere) {
-      if (rootsHere.has(r)) continue;
-      const mayAdd = ours.adds === 'members' || (ours.adds === 'admins' && admin);
-      if (!mayAdd) return 'the GroupInfo has people the signer may not add';
-    }
-    for (const r of rootsHere) if (!rootsThere.has(r) && !admin && r !== signerHere.root && r !== this.chat.identity.fingerprint) return 'the GroupInfo leaves out people the signer may not remove';
-    const banned = new Set([...ours.banned, ...theirs.banned].map((b) => b.device));
-    if (tree.some((l) => banned.has(l.device))) return 'the GroupInfo has a banned device';
-    if (ours.maxPeople > 0 && rootsThere.size > ours.maxPeople) return `the GroupInfo has more than ${ours.maxPeople} people`;
     return undefined;
+  }
+
+  /** Build `branches` and `head` from the whole log (`raw`, from index 0), once, for groups from before parent links. */
+  private async ensureBranches(raw: Bytes[]) {
+    if (this.meta.branches && this.meta.head !== undefined && this.meta.branches.nodes[this.meta.head]) return;
+    const cs = await ciphersuite();
+    const br = emptyBranches();
+    const hashes: string[] = [];
+    const n = Math.min(raw.length, this.meta.logNext);
+    let prev = '';
+    for (let i = 0; i < n; i++) {
+      const h = await hashEntry(raw[i]!);
+      const e = parseEntry(raw[i]!);
+      if (e && e.v === 1 && e.i === i && e.prev === prev) await addNode(br, e, hashes, cs);
+      hashes.push(h);
+      prev = h;
+      if (!this.meta.hashes[i]) this.meta.hashes[i] = h;
+      await this.chat.opts.device.ephemeral.put(this.logCopyKey(i), raw[i]!);
+    }
+    this.meta.branches = br;
+    const at = await logIndexOf(raw.slice(0, n), this.state.groupContext);
+    if (at !== undefined && br.nodes[at]) this.meta.head = at;
+    else {
+      const same = Object.keys(br.nodes)
+        .map(Number)
+        .filter((i) => br.nodes[i]!.e === String(this.epoch));
+      this.meta.head = same.length ? Math.max(...same) : undefined;
+    }
+  }
+
+  /**
+   * After a sync: where the group is, for someone who can't judge every step (see branches.ts).
+   * Sets `meta.rejoin` when the admins are on another branch than ours (a move), `needsHeal` when
+   * we are an admin and a fork on our branch has no admin step after it (settling it), and reports
+   * people who split the group on purpose.
+   */
+  private branchCheck(out: SyncResult) {
+    const br = this.meta.branches;
+    const head = this.meta.head;
+    if (!br || head === undefined || !br.nodes[head]) return;
+    const me = this.chat.identity.fingerprint;
+    const admin = this.policy.admins.includes(me);
+    const cut = cutOf(br, new Set([...this.policy.admins, ...genesisAdmins(br)]));
+    if (cut === undefined) {
+      // A group from before parent links: an admin's linked step starts the tree others can trust.
+      if (admin) this.meta.needsHeal = true;
+      return;
+    }
+    const kids = kidsOf(br);
+    const mine = ancestors(br, head);
+    let target: number | undefined;
+    let settle = false;
+    if (!mine.has(cut)) {
+      // Our step isn't on the trusted line at all (we were on a branch before it started).
+      const w = walk(br, kids, cut);
+      if (w.undecided === undefined) target = w.head;
+    } else {
+      const splitters = new Map<string, { address: Address; forks: Set<number>; late: boolean }>();
+      for (let n = cut; n !== head; ) {
+        const ks = kids.get(n) ?? [];
+        const myKid = ks.find((k) => mine.has(k));
+        if (myKid === undefined) break;
+        if (ks.length > 1) {
+          const win = decide(br, kids, n);
+          if (win === undefined) {
+            if (adminsAt(br, n).includes(me)) settle = true;
+          } else if (win !== myKid) {
+            const w = walk(br, kids, win);
+            if (w.undecided === undefined) target = w.head;
+            break;
+          } else {
+            // Settled our way: whoever wrote the other branches split it. On purpose if they did
+            // it at more than one fork, or carried on there after an admin had settled it.
+            const admins = new Set(adminsAt(br, n));
+            const settledAt = this.firstAdminStep(br, kids, myKid, admins);
+            for (const lose of ks) {
+              if (lose === myKid) continue;
+              for (const i of this.subtree(kids, lose)) {
+                const x = br.nodes[i]!;
+                if (x.x || x.r === me) continue;
+                const s = splitters.get(x.r) ?? { address: x.d, forks: new Set<number>(), late: false };
+                s.forks.add(n);
+                if (settledAt >= 0 && i > settledAt) s.late = true;
+                splitters.set(x.r, s);
+              }
+            }
+          }
+        }
+        n = myKid;
+      }
+      const seen = new Set(this.meta.splitSeen ?? []);
+      for (const [fp, s] of splitters) {
+        if (seen.has(fp) || (s.forks.size < 2 && !s.late)) continue;
+        seen.add(fp);
+        out.events.push({ type: 'split', fingerprint: fp, address: s.address });
+      }
+      if (seen.size !== (this.meta.splitSeen ?? []).length) this.meta.splitSeen = [...seen];
+    }
+    if (target !== undefined && target !== head && target !== this.meta.moveFailed) {
+      const gi = this.meta.rejoin?.at === target ? this.meta.rejoin.gi : undefined;
+      this.meta.rejoin = { at: target, gi: gi ?? '' };
+    } else {
+      this.meta.rejoin = undefined;
+      if (settle) this.meta.needsHeal = true;
+    }
+  }
+
+  private subtree(kids: Map<number, number[]>, top: number): number[] {
+    const out: number[] = [];
+    const stack = [top];
+    while (stack.length) {
+      const n = stack.pop()!;
+      out.push(n);
+      for (const k of kids.get(n) ?? []) stack.push(k);
+    }
+    return out;
+  }
+
+  private firstAdminStep(br: Branches, kids: Map<number, number[]>, top: number, admins: ReadonlySet<string>): number {
+    let first = -1;
+    for (const i of this.subtree(kids, top)) if (admins.has(br.nodes[i]!.r) && (first < 0 || i < first)) first = i;
+    return first;
+  }
+
+  /** People `branchCheck` reported as splitting this group's keys who are still in it. */
+  splitters(): Member[] {
+    const seen = new Set(this.meta.splitSeen ?? []);
+    return this.members().filter((m) => seen.has(m.fingerprint));
+  }
+
+  /** Remove someone who split the group's keys, and ban their devices so they can't join again with them. */
+  removeSplitter(fingerprintToRemove: string) {
+    return this.exclusive(async () => {
+      this.requireActive();
+      await this.pull();
+      const devices = leaves(this.state)
+        .filter((l) => l.root === fingerprintToRemove && l.leafIndex !== this.myLeaf)
+        .map((l) => ({ device: l.device, root: l.root }));
+      if (devices.length) await this.banAndRemove(devices);
+      await this.removeNow(fingerprintToRemove);
+    });
+  }
+
+  /** Someone rewrote log entries this device processed (see the `history-rewritten` event). */
+  get historyRewritten(): boolean {
+    return !!this.meta.rewritten;
+  }
+
+  /**
+   * Put rewritten log entries back from this device's own copy (needs `orderedLog.restore`). The
+   * group then goes on as before for everyone who remembers it; an admin's next step settles it
+   * for anyone who followed the rewritten version. Throws `not_found` if this device lacks a copy.
+   */
+  repairHistory() {
+    return this.exclusive(async () => {
+      const at = this.meta.rewritten?.at;
+      if (at === undefined) return;
+      const log = this.chat.provider.orderedLog;
+      if (!log.restore) throw new KeyholdError('unsupported', 'this storage cannot put log entries back');
+      const eph = this.chat.opts.device.ephemeral;
+      const copies: Bytes[] = [];
+      for (let i = at; i < this.meta.logNext; i++) {
+        const c = await eph.get(this.logCopyKey(i));
+        if (!c || (await hashEntry(c)) !== (this.meta.hashes[i] || this.meta.lastHash)) throw new KeyholdError('not_found', `this device has no copy of log entry ${i}`);
+        copies.push(c);
+      }
+      for (let i = 0; i < copies.length; i++) await log.restore(this.meta.space, at + i, copies[i]!);
+      this.checkedAt = -Infinity;
+      await this.pull();
+      if (!this.meta.rewritten && this.policy.admins.includes(this.chat.identity.fingerprint)) {
+        // A step of ours on top: anyone who followed the rewritten version comes back to it.
+        await this.commit([]);
+      }
+    });
   }
 
   /**

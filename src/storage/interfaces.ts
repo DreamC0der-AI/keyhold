@@ -102,6 +102,11 @@ export interface InviteInbox {
 export interface OrderedLog {
   read(space: SpaceRef, fromIndex: number): Promise<Bytes[]>;
   append(space: SpaceRef, index: number, entry: Bytes): Promise<CasResult>;
+  /**
+   * Optional: put `entry` at `index` whatever is there now (or nothing). Only for putting back
+   * entries someone rewrote, from a copy the caller checked against the hash chain it kept.
+   */
+  restore?(space: SpaceRef, index: number, entry: Bytes): Promise<void>;
 }
 
 export interface MailboxItem {
