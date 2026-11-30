@@ -1403,8 +1403,8 @@ function leavesOfGroupInfo(gi: mls.GroupInfo): MemberLeaf[] {
 /**
  * Spaces `address` manages whose group was run only by keys of `address` other than `keep`
  * (keys it reset or lost): every admin of the group that is in it is a device of `address` with
- * another root. Nobody can manage those groups any more (members' apps end them, see
- * `admins-reset`), so the app may delete the spaces. Reads each space's whole log: meant to run
+
+
  * once, after a reset.
  *
  * Judged from the newest GroupInfo that an admin made (signed by an admin's device with a valid
@@ -1538,7 +1538,7 @@ export class Group {
     return !this.meta.removed && !this.meta.accessLost && !this.meta.adminsReset && this.state.groupActiveState.kind === 'active';
   }
 
-  /** Every admin reset their key: the group is over (see `admins-reset`). */
+  /** Every admin reset their key and the group ended (only groups that ended before resets stopped acting by themselves). */
   get endedByReset() {
     return !!this.meta.adminsReset;
   }
@@ -2824,13 +2824,14 @@ export class Group {
   }
 
   /**
-   * Members whose address publishes another root key now (a key reset): report each once, and
-   * if this device is an admin, take their devices out of the group (the channel access follows
-   * in reconcile). Removing a key nobody can use again harms nobody, so no one is asked. Returns
-   * true when every admin reset: the group is over and nothing else may happen in it.
+   * Members whose address publishes another root key now (a key reset): report each once. Nothing
+   * else happens by itself: a new key in the directory proves nothing (whoever holds the GitHub
+   * account can publish one), so the old key's devices stay and the group goes on. A person lets
+   * the new key in with an invite, which takes the old key's devices out first (see `inviteMany`).
+   * A reset done with the recovery code or a passkey keeps the same key, so it never shows here.
    */
   private async handleResets(out: SyncResult): Promise<boolean> {
-    const { people, adminsGone } = this.resets();
+    const { people } = this.resets();
     const seen = new Set(this.meta.resetSeen ?? []);
     let changed = false;
     for (const p of people) {
@@ -2839,23 +2840,9 @@ export class Group {
       changed = true;
       out.events.push({ type: 'key-reset', fingerprint: p.fingerprint, address: p.address });
     }
-    if (changed) this.meta.resetSeen = [...seen];
-    if (adminsGone) {
-      this.meta.adminsReset = true;
-      const all = leaves(this.state);
-      const admins = [...new Set(this.policy.admins.flatMap((a) => all.filter((l) => l.root === a).map((l) => l.address)))];
-      out.events.push({ type: 'admins-reset', admins });
+    if (changed) {
+      this.meta.resetSeen = [...seen];
       await this.persist();
-      return true;
-    }
-    if (changed) await this.persist();
-    if (!people.length || !this.policy.admins.includes(this.chat.identity.fingerprint)) return false;
-    const gone = new Set(people.map((p) => p.fingerprint));
-    const targets = () => leaves(this.state).filter((l) => gone.has(l.root) && l.leafIndex !== this.myLeaf && this.chat.opts.registry.isResetRoot(l.root, l.address));
-    try {
-      await this.commit(() => targets().map((t) => ({ proposalType: 'remove', remove: { removed: t.leafIndex } }) as mls.Proposal), () => targets().length > 0);
-    } catch (err) {
-      if ((err as KeyholdError).code !== 'policy_rejected') throw err;
     }
     return false;
   }
