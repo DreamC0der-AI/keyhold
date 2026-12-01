@@ -19,12 +19,14 @@ export interface AttachmentRef {
 }
 
 export type AppContent =
+  /** `reply`: the id of the message this one answers. */
   | { t: 'text'; body: string; reply?: string }
+  /** Replace the text of message `ref`. Receivers accept it only from that message's author. */
   | { t: 'edit'; ref: string; body: string }
   | { t: 'delete'; ref: string }
   | { t: 'react'; ref: string; emoji: string }
   | { t: 'receipt'; ref: string; kind: 'delivered' | 'read' }
-  | { t: 'attachment'; file: AttachmentRef; caption?: string }
+  | { t: 'attachment'; file: AttachmentRef; caption?: string; reply?: string }
   /** Group name and avatar. Receivers accept it only from admins. */
   | { t: 'meta'; name?: string; avatar?: string }
   /** A non-owner admin asks the space manager's app to grant channel access. */
