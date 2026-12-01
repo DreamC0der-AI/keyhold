@@ -19,14 +19,16 @@ export interface AttachmentRef {
 }
 
 export type AppContent =
-  /** `reply`: the id of the message this one answers. */
-  | { t: 'text'; body: string; reply?: string }
+  /** `reply`: the id of the message this one answers. `fwd`: a copy of a message from another chat. */
+  | { t: 'text'; body: string; reply?: string; fwd?: true }
   /** Replace the text of message `ref`. Receivers accept it only from that message's author. */
   | { t: 'edit'; ref: string; body: string }
   | { t: 'delete'; ref: string }
   | { t: 'react'; ref: string; emoji: string }
   | { t: 'receipt'; ref: string; kind: 'delivered' | 'read' }
-  | { t: 'attachment'; file: AttachmentRef; caption?: string; reply?: string }
+  | { t: 'attachment'; file: AttachmentRef; caption?: string; reply?: string; fwd?: true }
+  /** Pin message `ref` to the top of the chat (`on`), or take it off. Who may is the app's rule. */
+  | { t: 'pin'; ref: string; on: boolean }
   /** Group name and avatar. Receivers accept it only from admins. */
   | { t: 'meta'; name?: string; avatar?: string }
   /** A non-owner admin asks the space manager's app to grant channel access. */
@@ -45,7 +47,11 @@ export type AppContent =
  */
 export type AppMessage = AppContent & { v: 1; id: string; ts: number; fast?: true; orig?: string };
 
-const TYPES = new Set(['text', 'edit', 'delete', 'react', 'receipt', 'attachment', 'meta', 'sys.grant', 'sys.close']);
+/**
+ * A type this version doesn't know (from a newer app) is still delivered, so the app can skip it
+ * quietly instead of reporting a message it couldn't read.
+ */
+const TYPE = /^[a-z][a-z0-9.]{0,31}$/;
 
 export function newMessageId(): string {
   return toHex(randomBytes(12));
@@ -68,6 +74,6 @@ export function encodeAppMessage(m: AppMessage): Uint8Array {
 export function decodeAppMessage(b: Uint8Array): AppMessage {
   const m = parseJsonBytes<AppMessage & { '~'?: string }>(b, 'message');
   delete m['~'];
-  if (!m || m.v !== 1 || typeof m.id !== 'string' || !TYPES.has(m.t)) throw new KeyholdError('bad_format', 'unknown message');
+  if (!m || m.v !== 1 || typeof m.id !== 'string' || typeof m.t !== 'string' || !TYPE.test(m.t)) throw new KeyholdError('bad_format', 'unknown message');
   return m;
 }

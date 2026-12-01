@@ -120,6 +120,13 @@ describe('metadata hygiene', () => {
     expect(sizes).toEqual([256, 512, 1024, 32768]);
     expect(decodeAppMessage(encodeAppMessage({ v: 1, id: 'x', ts: 1, t: 'text', body: 'ok' }))).toEqual({ v: 1, id: 'x', ts: 1, t: 'text', body: 'ok' });
   });
+
+  it('a message type from a newer app is still delivered; junk types are not', () => {
+    const later = { v: 1, id: 'x', ts: 1, t: 'poll.vote', choice: 2 } as never;
+    expect(decodeAppMessage(encodeAppMessage(later))).toMatchObject({ t: 'poll.vote', choice: 2 });
+    expect(decodeAppMessage(encodeAppMessage({ v: 1, id: 'p', ts: 1, t: 'pin', ref: 'm', on: true }))).toMatchObject({ t: 'pin', ref: 'm', on: true });
+    for (const t of ['', 'Text', 'a b', 'x'.repeat(40), 7]) expect(() => decodeAppMessage(encodeAppMessage({ v: 1, id: 'x', ts: 1, t } as never))).toThrow();
+  });
 });
 
 describe('history backup end to end', () => {

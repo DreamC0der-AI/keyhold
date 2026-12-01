@@ -215,6 +215,10 @@ describe.each(worlds)('chat on %s', (_n, make) => {
     await g.sendAttachment(new Uint8Array(10), { name: 'b.png', reply: m.id });
     const r2 = await ga!.sync();
     expect(r2.messages[0]!.message).toMatchObject({ t: 'attachment', reply: m.id });
+    // A forwarded copy says so.
+    await g.sendAttachment(new Uint8Array(10), { name: 'c.png', fwd: true });
+    const r3 = await ga!.sync();
+    expect(r3.messages[0]!.message).toMatchObject({ t: 'attachment', fwd: true });
   });
 
   it('safety numbers match on both sides; a new root key is flagged, not trusted', async () => {
