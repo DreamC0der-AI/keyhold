@@ -211,6 +211,10 @@ describe.each(worlds)('chat on %s', (_n, make) => {
     const got = await ga!.fetchAttachment(m.file);
     expect(Buffer.from(got).equals(Buffer.from(file))).toBe(true);
     await expect(ga!.fetchAttachment({ ...m.file, hash: m.file.hash.replace(/^./, (c) => (c === 'A' ? 'B' : 'A')) })).rejects.toMatchObject({ code: 'decrypt_failed' });
+    // A picture can answer a message.
+    await g.sendAttachment(new Uint8Array(10), { name: 'b.png', reply: m.id });
+    const r2 = await ga!.sync();
+    expect(r2.messages[0]!.message).toMatchObject({ t: 'attachment', reply: m.id });
   });
 
   it('safety numbers match on both sides; a new root key is flagged, not trusted', async () => {

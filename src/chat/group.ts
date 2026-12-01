@@ -2003,7 +2003,7 @@ export class Group {
   private lastSentTs = 0;
 
   /** Seal an attachment with a fresh key, upload it (box 7) and send the reference. */
-  async sendAttachment(data: Uint8Array, info: { name?: string; mime?: string; caption?: string } = {}) {
+  async sendAttachment(data: Uint8Array, info: { name?: string; mime?: string; caption?: string; reply?: string } = {}) {
     const p = this.chat.provider;
     if (data.length > p.limits.maxBlobBytes) throw new KeyholdError('config', 'attachment too large for this provider');
     const raw = randomBytes(32);
@@ -2012,7 +2012,7 @@ export class Group {
     const ref = await p.blobs.put(this.meta.space, sealed);
     const file: AttachmentRef = { ref, key: b64(raw), hash: b64(await sha256(sealed)), size: data.length, mime: info.mime, name: info.name };
     raw.fill(0);
-    return this.send({ t: 'attachment', file, caption: info.caption });
+    return this.send({ t: 'attachment', file, caption: info.caption, ...(info.reply ? { reply: info.reply } : {}) });
   }
 
   async fetchAttachment(file: AttachmentRef): Promise<Uint8Array> {
