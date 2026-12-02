@@ -4,6 +4,38 @@ End-to-end encryption for web apps: sign-in, key management, sealed data, and en
 
 The first app on keyhold is **[Chat over GitHub](https://github.com/DreamC0der-AI/chat-over-github)** ([live](https://chat-over-github.sunzy.app)): encrypted DMs and group chats where GitHub repos are the only storage. Everything GitHub-specific lives in that repo; nothing in keyhold depends on it.
 
+## The idea
+
+An end-to-end encrypted messaging app is mostly a storage problem. MLS (RFC 9420) solves the cryptography, but every app built on it still has to answer: where does each piece of data go, who may read and write it there, how long must it live, and what must that storage promise? Most apps answer with "our server", and the server ends up holding everything.
+
+Keyhold answers it once, without picking a server. It is a framework for building encrypted messaging apps where the channel is a plug-in:
+
+1. **List the data.** Keyhold names every piece of data a chat system handles: 30 types, from your root private key to a typing indicator.
+2. **Describe each one by its needs, not by where it goes.** Who reads it, who writes it, how long it lives, and what the storage must guarantee.
+3. **Derive the storage from the needs.** Data with the same needs falls into the same storage kind. There are 12 kinds (below). `classify()` does this in code, and a test fails if a change would move data to another kind.
+4. **Let a channel implement the kinds.** A provider (GitHub repos, a database, a file share, …) only stores bytes and carries out access changes. It never sees plaintext and never makes a security decision: every client checks every change itself.
+
+### Data has different lifecycles
+
+| Lifespan | Examples | What the storage must do |
+| --- | --- | --- |
+| Not stored | typing, online status | nothing: it is sent live or not at all |
+| A moment | comparing safety numbers, scanning a QR code to add a device | nothing: the two devices are side by side |
+| Seconds to days | MLS ratchet and epoch secrets | stay on the device and be **really deleted**, or forward secrecy is lost; never backed up |
+| Until read | an MLS Welcome for a new member | be deleted after the recipient reads it |
+| Days to weeks | invitations, invite tickets, pre-keys | expire, so stale ones stop working |
+| As long as the chat | messages, edits, reactions, attachments | be append-only for members, handle large files |
+| Permanent | the group's log of commits and rules | keep **one order** every member agrees on, and make a rewrite noticeable |
+| Years | your identity key and device list | be public, findable from your address alone, append-only |
+
+Access matters as much as time. Some data is only for **this device** (private keys), some only for **you** on all your devices (contacts, chat list, key backup), some for **the members** of one chat, some for **anyone** (public keys), and a few things must be writable by **strangers** but readable by one person (an invitation).
+
+### What follows from that
+
+- Most of it needs only "dumb" storage with access control. Only two kinds need a server that enforces rules on writes from non-members: the **invite inbox** (strangers write, one person reads) and the optional **claim-once store** (each key handed to exactly one taker). An app can leave the second out.
+- Backups can never contain data that must be deleted. Keyhold refuses to put such data in the personal store or vault (`mayBackUp`).
+- A provider says which kinds and options it supports (`capabilities`), the app asks for features (`resolveFeatures`), and a feature turns on only when both agree. For example, GitHub can't truly delete (git keeps history), so its provider reports no `true-delete`, and what keyhold removes there is already safe to keep: a used Welcome whose private key is gone, an encrypted file.
+
 ## Modules
 
 | Module | Import | Job | Runs in |
@@ -40,9 +72,9 @@ An app can use any subset. Chat over GitHub uses `chat`, `storage`, `keys` (reco
 - **Lost keys.** Someone who lost their root key (no passkey, no recovery code) can start over with a new key under the same address. Their contacts are told the key changed. Groups remove the old key's devices, and the person comes back only when someone invites the new key.
 - **Personal synced store.** Your contacts, chat list, read marks, blocks and settings, sealed with K and merged across your devices. The root key backup is kept here too, sealed with a recovery code (and, optionally, a passkey).
 
-### Where every piece of data lives
+### The 12 storage kinds
 
-We start from the data, not the channel. Each kind of chat data is described by who may read it, who may write it, and how long it must live. Those requirements group it into 12 storage kinds. A channel such as GitHub is then just a **provider**: it implements those kinds and never sees plaintext or makes a security decision. So the same protocol can run over another channel.
+These are the kinds the requirements above produce. Full table with lifespans, guarantees and every data type: [docs/chat-storage.md](docs/chat-storage.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-map-dark.png">
