@@ -1,29 +1,80 @@
 # keyhold
 
-Login, key management and end-to-end encryption for web apps, as three modules that only
-meet through small interfaces. Diorama Memory is the first user; nothing here is specific to it.
+End-to-end encryption for web apps: sign-in, key management, sealed data, and encrypted group chat on MLS (RFC 9420). Keyhold doesn't know which server or channel an app uses. It produces opaque, signed and encrypted bytes, and the app decides where they are stored.
+
+The first app on keyhold is **[Chat over GitHub](https://github.com/DreamC0der-AI/chat-over-github)** ([live](https://chat-over-github.sunzy.app)): encrypted DMs and group chats where GitHub repos are the only storage. Everything GitHub-specific lives in that repo; nothing in keyhold depends on it.
+
+## The idea
+
+An end-to-end encrypted messaging app is mostly a storage problem. MLS (RFC 9420) solves the cryptography, but every app built on it still has to answer: where does each piece of data go, who may read and write it there, how long must it live, and what must that storage promise? Most apps answer with "our server", and the server ends up holding everything.
+
+Keyhold answers it once, without picking a server. It is a framework for building encrypted messaging apps where the channel is a plug-in:
+
+1. **List the data.** Keyhold names every piece of data a chat system handles: 30 types, from your root private key to a typing indicator.
+2. **Describe each one by its needs, not by where it goes.** Who reads it, who writes it, how long it lives, and what the storage must guarantee.
+3. **Derive the storage from the needs.** Data with the same needs falls into the same storage kind. There are 12 kinds (below). `classify()` does this in code, and a test fails if a change would move data to another kind.
+4. **Let a channel implement the kinds.** A provider (GitHub repos, a database, a file share, …) only stores bytes and carries out access changes. It never sees plaintext and never makes a security decision: every client checks every change itself.
+
+### Data has different lifecycles
+
+| Lifespan | Examples | What the storage must do |
+| --- | --- | --- |
+| Not stored | typing, online status | nothing: it is sent live or not at all |
+| A moment | comparing safety numbers, scanning a QR code to add a device | nothing: the two devices are side by side |
+| Seconds to days | MLS ratchet and epoch secrets | stay on the device and be **really deleted**, or forward secrecy is lost; never backed up |
+| Until read | an MLS Welcome for a new member | be deleted after the recipient reads it |
+| Days to weeks | invitations, invite tickets, pre-keys | expire, so stale ones stop working |
+| As long as the chat | messages, edits, reactions, attachments | be append-only for members, handle large files |
+| Permanent | the group's log of commits and rules | keep **one order** every member agrees on, and make a rewrite noticeable |
+| Years | your identity key and device list | be public, findable from your address alone, append-only |
+
+Access matters as much as time. Some data is only for **this device** (private keys), some only for **you** on all your devices (contacts, chat list, key backup), some for **the members** of one chat, some for **anyone** (public keys), and a few things must be writable by **strangers** but readable by one person (an invitation).
+
+### What follows from that
+
+- Most of it needs only "dumb" storage with access control. Only two kinds need a server that enforces rules on writes from non-members: the **invite inbox** (strangers write, one person reads) and the optional **claim-once store** (each key handed to exactly one taker). An app can leave the second out.
+- Backups can never contain data that must be deleted. Keyhold refuses to put such data in the personal store or vault (`mayBackUp`).
+- A provider says which kinds and options it supports (`capabilities`), the app asks for features (`resolveFeatures`), and a feature turns on only when both agree. For example, GitHub can't truly delete (git keeps history), so its provider reports no `true-delete`, and what keyhold removes there is already safe to keep: a used Welcome whose private key is gone, an encrypted file.
+
+## Modules
 
 | Module | Import | Job | Runs in |
 | --- | --- | --- | --- |
-| Login | `keyhold/auth`, `keyhold/auth/server` | Prove **who** the user is: Google, Apple, 6-digit email code, or a self-custody seed phrase. Returns an `Identity`. Never unlocks anything. | browser + server (Workers, Node) |
-| Key management | `keyhold/keys`, `keyhold/keys/browser` | The notes key **K** and every way to unlock it: passkey (WebAuthn PRF), vault password (Argon2id), recovery code, this device, approval from another device by QR. | browser (envelope checks also on server) |
+| Chat | `keyhold/chat` | Encrypted DMs and groups on MLS: identity and directory, devices, group policy and invite tickets, pre-keys, messages, fork and rewrite detection, key reset, personal synced store, root key backup. | anywhere with WebCrypto |
+| Storage model | `keyhold/storage` | Every chat data type as a requirement (who reads, who writes, how long it lives), the 12 storage kinds derived from them, the provider interfaces and capabilities, and an in-memory provider for tests. | anywhere |
+| Key management | `keyhold/keys`, `keyhold/keys/browser` | One account key **K** and every way to unlock it: passkey (WebAuthn PRF), vault password (Argon2id), recovery code, this device, approval from another device by QR. | browser (envelope checks also on a server) |
 | Encryption | `keyhold/crypto` | Seal and open data with K before it syncs. Takes a `CryptoKey`, nothing else. | anywhere with WebCrypto |
+| Login | `keyhold/auth`, `keyhold/auth/server` | Prove **who** the user is: Google, Apple, 6-digit email code, or a self-custody seed phrase. Returns an `Identity`. Never unlocks anything. | browser + server (Workers, Node) |
 | Seed phrases | `keyhold/seed` | BIP39 helpers shared by the seed login and seed recovery. | anywhere |
-| Storage model | `keyhold/storage` | Every chat data type as a requirement (who reads, who writes, how long it lives), the 12 storage kinds derived from them, provider interfaces and capabilities, and an in-memory provider. | anywhere |
-| Chat | `keyhold/chat` | End-to-end encrypted DMs and groups on MLS (RFC 9420): identity and directory, group policy and invite tickets, personal synced store, root key backup. Channel-free. | anywhere with WebCrypto |
 | Helpers | `keyhold/util` | Bytes, base64url, canonical JSON, HKDF and `KeyholdError`, for apps and providers built on keyhold. | anywhere |
 
-The interfaces between them:
+The modules only meet through small interfaces:
 
 - auth → app: `Identity { provider, subject, email?, … }`. The app maps it to its own account id.
 - keys → crypto: a non-extractable AES-256-GCM `CryptoKey`.
 - seed → auth and keys: `deriveSeedSecrets(phrase)` gives an `identitySeed` (Ed25519 login key) and a separate `recoverySecret` (wraps K). Neither reveals the other.
 
-The design these follow is in the "E2E encrypted notes with Apple and Google login" doc.
+An app can use any subset. Chat over GitHub uses `chat`, `storage`, `keys` (recovery codes and passkeys) and `util`, and its own GitHub sign-in instead of `auth`. The login and key modules were first written for an encrypted notes app, which is the example in [docs/integration.md](docs/integration.md).
 
-## Encrypted chat: where every piece of data lives
+## Encrypted chat
 
-Keyhold also powers end-to-end encrypted chat (DMs and groups, on MLS). We start from the data, not the channel. Each kind of chat data is described by who may read it, who may write it, and how long it must live. Those requirements group it into 12 storage kinds. A channel such as GitHub is then just a **provider**: it implements those kinds and never sees plaintext or makes a security decision. So the same protocol can later run over another channel.
+### What it does
+
+- **DMs and groups are the same thing.** A DM is an MLS group with room for two people. Every message, edit, reaction and attachment is encrypted for the group's current members.
+- **Your identity is a key, not an account.** Each person has an Ed25519 root key. It certifies their devices (browsers), and its fingerprint is who they are. The address (for example `github:alice`) only says where to find them. The root key is used rarely: to add or revoke a device and to sign the person's public directory.
+- **Each device is a member.** Another browser of yours joins your chats by itself, because its certificate is signed by the same root key. A revoked device is removed from every group.
+- **Join on accept.** An admin signs an invite ticket bound to the invitee's root key. When the invitee accepts, their app joins with an MLS external commit. Every member checks the ticket.
+- **Write before they accept (pre-keys).** Each device can publish one reusable MLS KeyPackage in its directory, replaced every 7 days. An inviter adds the invitee straight away and messages wait for them. Devices added this way that never join are removed after 14 days.
+- **Rules every client enforces.** Group policy (admins, who may add, size limit, banned devices) lives in the encrypted group state. `checkCommit` is one rule set that every member runs on every change, using only the group state and the log, so all honest members reach the same verdict and reject the same bad commits. The storage never decides anything.
+- **Key rotation.** Each device commits a fresh key after 100 messages or 7 days. Removals rotate keys at once, so a removed member can't read what comes next. Old epoch keys are kept for 4 epochs, for late messages.
+- **Message types.** Text (with reply and forward), attachments (each file sealed with its own key), edits (accepted only from the author), deletes, reactions, delivery and read receipts, pins, group name and picture (accepted only from admins), and closing a chat. Messages are padded to size buckets, so the storage can't tell "ok" from a paragraph. Types from a newer app version are delivered, not reported as broken.
+- **Forks and rewrites.** Every commit names the log entry it builds on, so members agree on one history. Someone who forks the group on purpose is reported (`split`) and can be removed and banned. A storage that rewrites history is noticed (`history-rewritten`), and a device can put the log back from its own copy.
+- **Lost keys.** Someone who lost their root key (no passkey, no recovery code) can start over with a new key under the same address. Their contacts are told the key changed. Groups remove the old key's devices, and the person comes back only when someone invites the new key.
+- **Personal synced store.** Your contacts, chat list, read marks, blocks and settings, sealed with K and merged across your devices. The root key backup is kept here too, sealed with a recovery code (and, optionally, a passkey).
+
+### The 12 storage kinds
+
+These are the kinds the requirements above produce. Full table with lifespans, guarantees and every data type: [docs/chat-storage.md](docs/chat-storage.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/storage-map-dark.png">
@@ -34,7 +85,7 @@ Keyhold also powers end-to-end encrypted chat (DMs and groups, on MLS). We start
 | --- | --- | --- | --- |
 | 1 | Secure keystore | this device | root and device private keys, decrypted cache |
 | 2 | Ephemeral key store | this device | one-time and ratchet keys, deleted after use, never backed up |
-| 3 | Public directory | anyone / owner | identity key, signed device list, profile |
+| 3 | Public directory | anyone / owner | identity key, signed device list, profile, pre-keys |
 | 4 | Claim-once store *(build option)* | taker / owner | one-time KeyPackages for adding someone who is offline |
 | 5 | Ordered log | members | commits, group policy, GroupInfo, in one agreed order |
 | 6 | Mailbox | members | messages, edits, reactions, receipts |
@@ -43,11 +94,40 @@ Keyhold also powers end-to-end encrypted chat (DMs and groups, on MLS). We start
 | 9 | Backup vault | only you | root key backup |
 | 10 | Out of band | two people or devices | safety numbers, QR device link (no storage) |
 | 11 | Invite inbox | anyone writes, recipient reads | invite notices (server-enforced) |
-| 12 | Personal synced store | only you, all devices | contacts, chat list, read marks, settings, history backup |
+| 12 | Personal synced store | only you, all devices | contacts, chat list, read marks, settings, optional history backup |
 
-Keyhold itself has no channel code: it ships only an in-memory provider for tests. Apps bring their own provider. [Chat over GitHub](https://github.com/DreamC0der-AI/chat-over-github) is the first: it maps each kind to GitHub repos and serves the invite inbox (11) from a small Worker.
+Providers declare which kinds and options they support (`capabilities`), and an app turns features on to match (`resolveFeatures`). Keyhold ships only an in-memory provider. Chat over GitHub maps the kinds to GitHub repos and serves the invite inbox (11) from a small Cloudflare Worker; see its [docs/github-provider.md](https://github.com/DreamC0der-AI/chat-over-github/blob/main/docs/github-provider.md).
 
-Design: [docs/chat-storage.md](docs/chat-storage.md). Audit and known limits: [docs/chat-audit.md](docs/chat-audit.md).
+### Using it
+
+```ts
+import { resolveFeatures } from 'keyhold/storage';
+import { Chat, createRootKey, createDeviceIdentity, DirectoryWriter, IdentityRegistry, newDeviceId } from 'keyhold/chat';
+
+const provider = myProvider();                      // any StorageProvider
+const root = createRootKey();                       // first device only; back it up with backupRootKey
+const identity = await createDeviceIdentity(device, root, `github:${login}`, newDeviceId());
+await new DirectoryWriter(provider.directory, identity.address).publish(root, identity.cert);
+const chat = await Chat.open({
+  provider, device, identity,
+  registry: new IdentityRegistry(provider.directory, personal.pinStore()),
+  features: resolveFeatures(provider, { preKeys: true }),
+});
+
+const dm = await chat.startDm('github:alice');
+await dm.send({ t: 'text', body: 'hi' });
+const { messages, events } = await dm.sync();      // call on a timer
+await chat.acceptInvites();                         // also on a timer
+```
+
+Apps must follow a few rules, such as running one `Chat` per device and deduplicating messages by sender and id. They are listed in [docs/chat-storage.md](docs/chat-storage.md) ("What an app must do").
+
+### Design and audit
+
+- [docs/chat-storage.md](docs/chat-storage.md): layers, data types, identity, groups, policy, forks, the app contract.
+- [docs/chat-audit.md](docs/chat-audit.md): threat model, audit findings, known limits.
+
+What it protects against, in short: the storage operator (GitHub, Cloudflare) can read and rewrite what it stores and sees metadata, but can't read messages, names, contacts or attachments, and can't forge or silently rewrite history. A removed member can't read what is sent after the removal. What it doesn't hide: who is in which group and when they post. Each group's GroupInfo must stay readable so devices can join without waiting for someone online, and it lists the members' device certificates.
 
 ## How the key scheme works
 
@@ -169,7 +249,7 @@ The browser refuses to sign a challenge issued for another origin.
 
 See [docs/integration.md](docs/integration.md) for tables, endpoints and the order of screens.
 
-## Security notes
+## Security notes (keys and login)
 
 - Protects against database leaks, backups, hosting staff and anyone with server access.
   It can't protect against a server that ships altered app code; that's true for every
@@ -183,11 +263,11 @@ See [docs/integration.md](docs/integration.md) for tables, endpoints and the ord
 ## Development
 
 ```sh
-npm install
-npm test              # vitest: crypto, keys, auth (fake IdPs, fake authenticator, fake IndexedDB, SQLite as D1)
+npm install           # also patches ts-mls 1.6.4 (scripts/patch-ts-mls.mjs) and builds dist/
+npm test              # vitest: chat (groups, attacks, forks, pre-keys, key reset, ...), storage, crypto, keys, auth
 npm run typecheck
 npm run test:browser  # real Chromium + virtual PRF authenticator (needs playwright)
 npm run build         # dist/
 ```
 
-Consume it from another repo with `"keyhold": "github:DreamC0der-AI/keyhold#<commit or tag>"` (built on install). Pin a commit or tag so an app only moves to a new keyhold on purpose.
+Use it from another repo with `"keyhold": "github:DreamC0der-AI/keyhold#<commit>"` (built on install). Pin a commit so an app only moves to a new keyhold on purpose. The MLS library, [ts-mls](https://www.npmjs.com/package/ts-mls), is pinned exactly; it hasn't had a formal audit.
