@@ -1,6 +1,6 @@
 {
   "name": "keyhold",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Login, key management and end-to-end encryption for web apps, including MLS group chat over pluggable storage. Channel-free: storage providers live in the apps that use it.",
   "license": "UNLICENSED",
   "private": true,
