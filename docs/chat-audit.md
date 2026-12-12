@@ -73,9 +73,13 @@ Keyhold on its own terms, as a library other apps could use, covering PRs #12 to
 4. **Address claims of added members.** In an offline add (box 4), the adder checks the KeyPackage against the invitee's directory; other members trust the adder (an admin) on that.
 5. **Metadata.** GitHub sees who is in which chat, when they post, how big each item is (in buckets), and every GroupInfo, which lists members' device certificates (root keys and addresses). Repo names are random.
 6. **Deleted data stays in git history.** Drop box items and blobs are deleted, but GitHub keeps them. That's safe for Welcomes (their private keys are gone) and tickets (not secret), and attachments are encrypted.
-7. **Invite inbox rate limit.** The Worker relies on GitHub's own invitation limits; it has no limit of its own.
+7. **Invite inbox limits.** The inbox is the app's, not keyhold's. Chat over GitHub's Worker caps each inbox (50 entries per sender, 500 in all) and rate-limits posts per user, on top of GitHub's own invitation limits.
 8. **Deep imports from ts-mls.** The client uses three internal ts-mls modules (`messageProtection`, `keyPackage`, `ratchetTree`) to learn the sender of a message, which ts-mls doesn't return. The version is pinned exactly (1.6.4).
 9. **History backup tradeoff.** On by default. Anyone who gets K can read the backed-up history.
+
+## Release check (2026-12-12, version 1.0.0)
+
+The code is unchanged since the 2026-11-30 audit fixes (B6 key forks, B7 admin-signed GroupInfo for lost-key spaces) and the 2026-12-01 message types (pin, forward). A fresh pass over the crypto entry points found nothing new: envelopes bind version, kind, id, account and parameters as AES-GCM additional data; password envelopes refuse Argon2 settings below the minimum; recovery codes carry a checksum and give a 128-bit secret. 190 tests pass. Two apps use it: [Chat over GitHub](https://github.com/DreamC0der-AI/chat-over-github) and [Agent Chat over GitHub](https://github.com/DreamC0der-AI/Agent-Chat-over-Github).
 
 ## Live run against real GitHub
 

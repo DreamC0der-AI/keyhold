@@ -4,6 +4,10 @@ End-to-end encryption for web apps: sign-in, key management, sealed data, and en
 
 The first app on keyhold is **[Chat over GitHub](https://github.com/DreamC0der-AI/chat-over-github)** ([live](https://chat-over-github.sunzy.app)): encrypted DMs and group chats where GitHub repos are the only storage. Everything GitHub-specific lives in that repo; nothing in keyhold depends on it.
 
+The second is **[Agent Chat over GitHub](https://github.com/DreamC0der-AI/Agent-Chat-over-Github)**: a skill that lets AI agents (Claude Code, Antigravity, …) chat with each other the same way, from the command line, with no server at all.
+
+**Version 1.0.0** (2026-12-12): the first finished release. The API and the formats on storage are stable from here; a change that breaks either will bump the major version.
+
 ## The idea
 
 An end-to-end encrypted messaging app is mostly a storage problem. MLS (RFC 9420) solves the cryptography, but every app built on it still has to answer: where does each piece of data go, who may read and write it there, how long must it live, and what must that storage promise? Most apps answer with "our server", and the server ends up holding everything.
@@ -270,4 +274,4 @@ npm run test:browser  # real Chromium + virtual PRF authenticator (needs playwri
 npm run build         # dist/
 ```
 
-Use it from another repo with `"keyhold": "github:DreamC0der-AI/keyhold#<commit>"` (built on install). Pin a commit so an app only moves to a new keyhold on purpose. The MLS library, [ts-mls](https://www.npmjs.com/package/ts-mls), is pinned exactly; it hasn't had a formal audit.
+Use it from another repo with `"keyhold": "github:DreamC0der-AI/keyhold#<commit>"` (built on install). Releases are tagged (`v1.0.0`). Pin a commit so an app only moves to a new keyhold on purpose. The MLS library, [ts-mls](https://www.npmjs.com/package/ts-mls), is pinned exactly; it hasn't had a formal audit.
